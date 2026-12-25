@@ -369,15 +369,15 @@ class RtpSession(
             return
         }
 
-        if (profile.a10Bridge) {
+        if (profile.a10Bridge || profile.pcmPlaybackDevice != null) {
             val ready = try {
                 initAudio() && running.get()
             } catch (e: Exception) {
-                Log.e(TAG, "A10 audio initialization failed", e)
+                Log.e(TAG, "${profile.name} audio initialization failed", e)
                 false
             }
             if (!ready) {
-                listener?.onRtpError("A10 audio route unavailable")
+                listener?.onRtpError("${profile.name} audio route unavailable")
                 stop()
                 return
             }
@@ -632,6 +632,33 @@ class RtpSession(
             if (!profile.a10Bridge && audioDiagnosticsEnabled()) logCaptureDiagnostics(record)
         }
 
+        profile.pcmPlaybackDevice?.let { device ->
+            enableIncallMusic()
+            // The kernel rejects PCM prepare without an active mixer backend.
+            val mixer = DeviceProfile.resolveCmd(profile.mixerIncallMusicCmd)
+            if (mixer.isBlank() || !running.get()) return false
+            RootShell.exec(mixer)
+            if (!running.get()) return false
+            val rate = playbackRate
+            val args = "play -D 0 -d $device -c 2 -r $rate -b 16 -p ${rate / 100} -m -w 3000 -n 3 -q 6"
+            val player = RootPcm.start(TINYPCM, args, "play") ?: run {
+                listener?.onRtpStats("Cannot open PCM C0D$device for cellular uplink")
+                return false
+            }
+            synchronized(ROOT_PCM_LOCK) {
+                if (!running.get()) {
+                    player.stop()
+                    return false
+                }
+                pcmPlayback = player
+            }
+            playbackChannels = 1
+            nextPlayNs = 0L
+            playbackUsageName = "PCM C0D$device"
+            Log.i(TAG, "Direct playback $playbackUsageName at $rate Hz, capture=$audioSourceName")
+            return true
+        }
+
         // Minimum buffer for lowest latency.  incall_music injects
         // AudioTrack output digitally into the modem uplink — there is no
         // acoustic speaker→mic path, so deep-buffer headroom is unnecessary.
@@ -786,6 +813,11 @@ class RtpSession(
      * routes they needed go.
      */
     private fun stopRootPcm(): Unit = synchronized(ROOT_PCM_LOCK) {
+        if (profile.pcmPlaybackDevice != null) {
+            pcmPlayback?.stop()
+            pcmPlayback = null
+            return
+        }
         val route = profile.rootPcm ?: return
         val cap = pcmCapture
         val play = pcmPlayback
@@ -1795,7 +1827,12 @@ class RtpSession(
             if (running.get()) {
                 Log.e(TAG, "Root PCM playback ended: ${e.message} (${pcm.recentMessages()})")
                 listener?.onRtpStats("Root PCM playback ended: ${pcm.recentMessages()}")
-                pcmPlayback = null
+                if (profile.pcmPlaybackDevice != null) {
+                    listener?.onRtpError("Direct cellular playback stopped")
+                    stop()
+                } else {
+                    pcmPlayback = null
+                }
             }
             return
         }

@@ -139,8 +139,8 @@ build_tool_arch() {
     local NAME="$1" GOARCH_="$2" SIG="$3" OUT="$4"
     local SRC="$SCRIPT_DIR/tools/$NAME"
 
-    # A pre-built binary of the right architecture is good enough
-    if [ -f "$OUT" ] && file "$OUT" 2>/dev/null | grep -q "$SIG"; then
+    # The bundled tinymix predates multi-value voice controls.
+    if [ "$NAME" != tinymix ] && [ -f "$OUT" ] && file "$OUT" 2>/dev/null | grep -q "$SIG"; then
         echo "Using existing $NAME: $OUT"
         return 0
     fi
@@ -148,7 +148,7 @@ build_tool_arch() {
     if command -v go &>/dev/null && [ -f "$SRC/main.go" ]; then
         echo "Building $NAME for $GOARCH_..."
         (cd "$SRC" && GOOS=linux GOARCH="$GOARCH_" GOARM=7 CGO_ENABLED=0 \
-            go build -ldflags='-s -w' -o "$OUT" .)
+            go build -trimpath -ldflags='-s -w' -o "$OUT" .)
         if [ -f "$OUT" ]; then
             chmod 755 "$OUT"
             echo "$NAME built: $OUT ($(du -h "$OUT" | cut -f1))"
@@ -164,6 +164,7 @@ build_tool_arch() {
 
 build_tinymix() {
     echo ""
+    command -v go >/dev/null || { echo "Go is required to rebuild tinymix"; exit 1; }
     echo "=== Building tinymix (static, one per ABI) ==="
     echo ""
 
@@ -171,16 +172,16 @@ build_tinymix() {
     # that contain `long`: an arm64 binary talks a different ioctl ABI than an
     # armeabi-v7a one, and neither works on the other's kernel.  install.sh
     # picks the matching one at flash time.
-    build_tool_arch tinymix arm64 "ARM aarch64" "$SCRIPT_DIR/magisk/tinymix"
-    build_tool_arch tinymix arm   "ELF 32-bit.*ARM" "$SCRIPT_DIR/magisk/tinymix32"
+    build_tool_arch tinymix arm64 "ARM aarch64" "$MODULE_DIR/tinymix"
+    build_tool_arch tinymix arm   "ELF 32-bit.*ARM" "$MODULE_DIR/tinymix32"
 }
 
 build_tinypcm() {
     echo ""
     echo "=== Building tinypcm (static, one per ABI) ==="
     echo ""
-    build_tool_arch tinypcm arm64 "ARM aarch64" "$SCRIPT_DIR/magisk/tinypcm"
-    build_tool_arch tinypcm arm   "ELF 32-bit.*ARM" "$SCRIPT_DIR/magisk/tinypcm32"
+    build_tool_arch tinypcm arm64 "ARM aarch64" "$MODULE_DIR/tinypcm"
+    build_tool_arch tinypcm arm   "ELF 32-bit.*ARM" "$MODULE_DIR/tinypcm32"
 }
 
 # abox_pos.ko needs the S10e kernel tree to build (tools/abox-pos/build.sh), so
@@ -188,9 +189,9 @@ build_tinypcm() {
 copy_abox_pos() {
     local KO="$SCRIPT_DIR/tools/abox-pos/abox_pos.ko"
     if [ -f "$KO" ]; then
-        cp "$KO" "$SCRIPT_DIR/magisk/abox_pos.ko"
+        cp "$KO" "$MODULE_DIR/abox_pos.ko"
         echo "Included abox_pos.ko from tools/abox-pos ($(du -h "$KO" | cut -f1))"
-    elif [ -f "$SCRIPT_DIR/magisk/abox_pos.ko" ]; then
+    elif [ -f "$MODULE_DIR/abox_pos.ko" ]; then
         echo "Using prebuilt magisk/abox_pos.ko"
     else
         echo "WARNING: no abox_pos.ko — the S10e (Exynos 9820) will have no call"
@@ -203,7 +204,11 @@ build_magisk() {
     echo "=== Building Magisk module ==="
     echo ""
 
-    # Build tinymix binary for ABOX mixer control (required on Samsung Exynos)
+    # Package rebuilt helpers without overwriting the tracked module template.
+    mkdir -p "$SCRIPT_DIR/app/build"
+    MODULE_DIR=$(mktemp -d "$SCRIPT_DIR/app/build/magisk.XXXXXXXX")
+    trap 'rm -rf -- "$MODULE_DIR"' EXIT
+    cp -a "$SCRIPT_DIR/magisk/." "$MODULE_DIR/"
     build_tinymix
     build_tinypcm
     copy_abox_pos
@@ -211,11 +216,11 @@ build_magisk() {
     # Copy the APK into the Magisk module as a system priv-app.
     # This makes the app a privileged system app, enabling permissions
     # like CAPTURE_AUDIO_OUTPUT that are required for telephony audio capture.
-    mkdir -p "$SCRIPT_DIR/magisk/system/priv-app/Gateway"
-    cp "$SCRIPT_DIR/gateway.apk" "$SCRIPT_DIR/magisk/system/priv-app/Gateway/Gateway.apk"
+    mkdir -p "$MODULE_DIR/system/priv-app/Gateway"
+    cp "$SCRIPT_DIR/gateway.apk" "$MODULE_DIR/system/priv-app/Gateway/Gateway.apk"
     echo "Included APK as priv-app in Magisk module"
 
-    cd "$SCRIPT_DIR/magisk"
+    cd "$MODULE_DIR"
     rm -f "$SCRIPT_DIR/gateway-magisk.zip"
     zip -r "$SCRIPT_DIR/gateway-magisk.zip" . \
         -x "*.DS_Store" -x "__MACOSX/*"

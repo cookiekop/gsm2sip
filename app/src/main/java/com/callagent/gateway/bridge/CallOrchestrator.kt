@@ -1034,10 +1034,10 @@ class CallOrchestrator(
             override fun onRtpError(error: String) {
                 Log.e(TAG, "RTP error: $error")
                 listener?.onError("RTP: $error")
-                if (GsmCallManager.profile.a10Bridge) {
+                if (GsmCallManager.profile.a10Bridge || GsmCallManager.profile.pcmPlaybackDevice != null) {
                     synchronized(this@CallOrchestrator) {
                         if (generation == gen && activeRtpSession === session) {
-                            tearDown("A10 audio path unavailable")
+                            tearDown(error)
                         }
                     }
                 }

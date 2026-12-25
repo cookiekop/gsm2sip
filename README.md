@@ -57,6 +57,7 @@ remote actually offered rather than failing a call over a preference.
 
 | Device | SoC | Agent → caller | Caller → agent | Status |
 |---|---|---|---|---|
+| Redmi K30 4G (`phoenix`) | Xiaomi SM7150 | Magisk `tinypcm` on C0D27 / MultiMedia9 | Android `VOICE_DOWNLINK` | Verify two-way speech on the target firmware |
 | Xiaomi Poco X3 NFC (`surya`) | Qualcomm SM6150/SM7150, WCD9375 | digital, via `incall_music` → `Telephony Tx` | digital, via `VOICE_DOWNLINK` | **fully working** on LineageOS and MIUI 14 |
 | Samsung Galaxy S4 Mini (`serranolte`) | Qualcomm MSM8960, WCD9304 | digital, via `incall_music` | digital, via `VOC_REC_*` | **fully working** |
 | Samsung Galaxy A10 (`a10`, SM-A105FN) | Exynos 7884 (`exynos7884b`) | Samsung CALLFWD audio route | `VOICE_DOWNLINK` | two-way outbound audio verified on stock Android 11, `A105FNXXS8CVH1` |
@@ -410,9 +411,14 @@ Prebuilt APK and Magisk module:
 **[github.com/pulpoff/gsm2sip/releases](https://github.com/pulpoff/gsm2sip/releases)**
 
 Install the Magisk module — it carries the APK as a privileged system app.
-Building from source is only needed to change something; see below.
+For the Redmi K30 4G, build this fork from source. The upstream release lacks
+the Phoenix audio route and the multi-value mixer fix.
 
 ## Build
+
+Use JDK 17, Android SDK 34, Go 1.24.7 or newer, zip and unzip. Run
+`SKIP_INSTALL=1 ./build.sh release` to package without installing on a phone.
+The build compiles both tinymix binaries in a temporary copy of the module.
 
 ```bash
 chmod +x build.sh
@@ -953,11 +959,10 @@ The `gateway-magisk.zip` module does two critical things:
 - **Agent hears itself / heavy noise**: capture must use `VOICE_DOWNLINK`, not
   `VOICE_CALL`. The latter mixes uplink and downlink, and the uplink carries
   the injected agent audio.
-- **Caller hears the room or their own echo**: the phone's mic is in the GSM
-  uplink. Muting it only works through `AudioManager` — the ALSA voice mutes
-  are rewritten by the HAL, and they are 3-element arrays
-  (`{mute, session_vsid, ramp_ms}`), so a single-value `tinymix` write silently
-  does nothing.
+- **Caller hears the room or their own echo**: verify that the physical microphone
+  is muted. Qualcomm voice controls require three distinct fields
+  (`mute`, `session_vsid`, `ramp_ms`). The old helper repeated the first value
+  across all fields, which could cause invalid session IDs.
 - **Calls loop back and never answer**: the Own Number setting is unset, so the
   gateway is INVITEing its own extension.
 - **One-way audio**: Ensure the Magisk module is installed and device is rebooted

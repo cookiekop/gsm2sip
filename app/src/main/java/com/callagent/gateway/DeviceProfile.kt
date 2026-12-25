@@ -111,6 +111,7 @@ data class DeviceProfile(
      *  AudioTrack.  For a device whose HAL cannot reach the call audio at all;
      *  null everywhere else.  See [RootPcmRoute]. */
     val rootPcm: RootPcmRoute? = null,
+    val pcmPlaybackDevice: Int? = null,
 
     /** `key=value` HAL parameters set through AudioManager.setParameters()
      *  once the call is up and before the playback track is created.
@@ -551,7 +552,7 @@ data class DeviceProfile(
                 sm6150Family ||
                     device == "surya" || device == "karna" ||
                     device == "sunfish" || board == "sunfish" || hw == "sunfish" ->
-                    sm6150()
+                    sm6150(device, Build.MANUFACTURER)
 
                 // Google Tensor G2 (Pixel 7 / 7 Pro / 7a).  An exact match on
                 // the platform name: the SoC is Samsung-derived but the audio
@@ -1012,45 +1013,27 @@ data class DeviceProfile(
             appopsPropagationMs = 300,
         )
 
-        fun sm6150() = DeviceProfile(
-            name = "SM6150/SM7150 (WCD9375)",
+        fun sm6150(device: String = "", manufacturer: String = ""): DeviceProfile {
+            // Phoenix opens the AFE proxy even for INCALL_MUSIC. The vendor uplink uses PCM 27 (MultiMedia9).
+            val phoenix = device == "phoenix" && manufacturer.equals("Xiaomi", ignoreCase = true)
+            val ports = if (phoenix) listOf(9) else listOf(1, 2, 5, 9)
+            val musicInputs = ports.joinToString("") {
+                "tinymix 'Incall_Music Audio Mixer MultiMedia$it' 1 2>/dev/null; "
+            }
+            return sm6150Profile(phoenix, musicInputs)
+        }
+
+        private fun sm6150Profile(phoenix: Boolean, musicInputs: String) = DeviceProfile(
+            name = if (phoenix) "Redmi K30 4G (phoenix)" else "SM6150/SM7150 (WCD9375)",
+            pcmPlaybackDevice = if (phoenix) 27 else null,
             mixerSetupCmd = buildString {
-                // The downlink has to stay audible on the speaker: capture on
-                // this device is acoustic (the HAL gives no in-call recording
-                // and no telephony-RX capture), so the microphone hearing the
-                // speaker is the only way the agent hears the caller at all.
-                // Muting it is why the agent ended up hearing just the room.
-                append("tinymix 'Voice Rx Device Mute' 0 4294967295 20 2>/dev/null; ")
-                // Keep the uplink stream itself open — incall_music injects
-                // into it — but mute the *device* (microphone) leg of it.
-                // Without this the physical mic is mixed into the modem
-                // uplink, so the caller hears the room and their own voice
-                // coming back off the phone's speaker.  The two controls are
-                // separate on purpose: 'Voice Tx Mute' would silence the whole
-                // TX path including the injected agent audio, whereas
-                // 'Voice Tx Device Mute' drops only the mic contribution.
-                // AudioRecord keeps working — it reads the mic directly rather
-                // than through the voice TX path.
-                // These voice controls are 3-element arrays — the QCOM HAL
-                // writes them as {mute, session_vsid, ramp_ms} with
-                // ALL_SESSION_VSID = 0xFFFFFFFF.  "tinymix 'X' 1" only sets
-                // element 0, leaving mute untouched, which is why the earlier
-                // single-value writes silently did nothing.
+                val muteRx = if (phoenix) 1 else 0
+                append("tinymix 'Voice Rx Device Mute' $muteRx 4294967295 20 2>/dev/null; ")
+                // Mute the physical microphone while keeping the injected uplink open.
+                // Qualcomm expects mute, all-session VSID and ramp duration in one write.
                 append("tinymix 'Voice Tx Mute' 0 4294967295 20 2>/dev/null; ")
                 append("tinymix 'Voice Tx Device Mute' 1 4294967295 20 2>/dev/null; ")
-                // Digital injection: agent audio -> modem uplink.
-                // MultiMedia5 is the one that matters here: with a voice call
-                // up, the AudioTrack lands on MultiMedia5 (visible as
-                // "TERT_MI2S_RX Audio Mixer MultiMedia5: On"), not MultiMedia1/2
-                // the way it does on MSM8930.  Opening only MM1/MM2 left the
-                // agent's audio going to the speaker instead of the uplink, so
-                // the caller heard nothing from the agent — only their own
-                // voice echoing back off the mic.  All four available ports are
-                // opened so this survives the HAL choosing another front-end.
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia1' 1 2>/dev/null; ")
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia2' 1 2>/dev/null; ")
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia5' 1 2>/dev/null; ")
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia9' 1 2>/dev/null; ")
+                append(musicInputs)
                 // In-call record direction.  The driver accepts 0-2 only
                 // (3/"both" is rejected as invalid argument), and it sits at 1
                 // — uplink — by default.  Uplink is our own side of the call,
@@ -1099,10 +1082,7 @@ data class DeviceProfile(
                 append("tinymix 'MultiMedia9 Mixer VOC_REC_UL' 0 2>/dev/null")
             },
             mixerIncallMusicCmd = buildString {
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia1' 1 2>/dev/null; ")
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia2' 1 2>/dev/null; ")
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia5' 1 2>/dev/null; ")
-                append("tinymix 'Incall_Music Audio Mixer MultiMedia9' 1 2>/dev/null; ")
+                append(musicInputs)
                 append("tinymix 'Voice Tx Mute' 0 4294967295 20 2>/dev/null; ")
                 // Re-assert the mic mute here as well as in mixerSetupCmd.  The
                 // write is accepted either way (rc=0), but the HAL rewrites the
@@ -1124,21 +1104,7 @@ data class DeviceProfile(
             // MultiMedia9 is the front-end VOICE_CALL lands on here, so it is
             // the one that actually has to carry VOC_REC.
             mixerCaptureCmd = buildString {
-                // DIAGNOSTIC: silence everything local, so the only audio that
-                // can reach the far end is the digital in-call path.  These
-                // mutes are issued here rather than in mixerSetupCmd because
-                // the voice mutes are gated on the HAL's is_call_active flag,
-                // which RtpSession only sets on the way into initAudio — a
-                // mute written before that is discarded, which is why every
-                // earlier attempt at muting the mic did nothing.
-                //   Voice Rx Device Mute -> downlink no longer reaches the
-                //     speaker, so nothing is audible on the phone.
-                //   Voice Tx Device Mute -> microphone leaves the GSM uplink,
-                //     so the caller stops hearing the room and their own echo.
-                //   DEC MUX / ADC volumes -> the microphone is dead at the
-                //     codec, so AudioRecord cannot pick the room up either.
-                // If the agent can still hear the caller with all of this on,
-                // in-call digital capture is genuinely working.
+                // Reapply device mutes after the HAL activates the call.
                 append("tinymix 'Voice Rx Device Mute' 1 4294967295 20 2>/dev/null; ")
                 append("tinymix 'Voice Tx Device Mute' 1 4294967295 20 2>/dev/null; ")
                 append("tinymix 'DEC1 MUX' 'ZERO' 2>/dev/null; ")
@@ -1191,12 +1157,8 @@ data class DeviceProfile(
             noiseGateThreshold = 0,
             echoGateThreshold = 300,
             doubleTalkRatio = 1.5f,
-            requireSpeakerMode = true,
+            requireSpeakerMode = !phoenix,
             incallMusicParam = "incall_music_enabled",
-            // Capture is acoustic, so the caller's voice has to be loud on the
-            // speaker for the microphone to pick it out of the room.  Nothing
-            // of ours plays locally any more — the agent's audio goes straight
-            // to Telephony Tx — so there is no feedback cost to turning this up.
             voiceCallVolPercent = 100,
             // It reads silent only while the HAL believes the call is
             // inactive.  With call_state announced first the in-call record
@@ -1212,10 +1174,6 @@ data class DeviceProfile(
             // as echo — a deadlock it cannot leave on its own.
             playbackLeaksIntoCapture = false,
             preferUnprocessedMic = true,
-            // Measured: TYPE_TELEPHONY is offered as an input and
-            // setPreferredDevice is accepted (routedFrom=18), but every source
-            // then reads rawCapRMS=0 — this HAL provides no downlink capture,
-            // and forcing the route takes the working mic fallback with it.
             captureFromTelephonyRx = false,
             playbackToTelephonyTx = true,
             // The HAL binds the usecase at track creation, so the parameter

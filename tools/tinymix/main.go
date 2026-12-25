@@ -284,7 +284,26 @@ func getElemValue(fd int, id elemID) (elemValue, error) {
 	return val, err
 }
 
-func setElemValue(fd int, id elemID, info elemInfo, valueStr string) error {
+func putIntegers(dst []byte, count uint32, values []string) error {
+	if len(values) != 1 && len(values) != int(count) {
+		return fmt.Errorf("expected one or %d integer values, got %d", count, len(values))
+	}
+	for i := uint32(0); i < count; i++ {
+		v := values[0]
+		if len(values) > 1 {
+			v = values[i]
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid integer: %s", v)
+		}
+		putLong(dst, i, n)
+	}
+	return nil
+}
+
+func setElemValue(fd int, id elemID, info elemInfo, values []string) error {
+	valueStr := values[0]
 	var val elemValue
 	val.ID = id
 
@@ -304,12 +323,8 @@ func setElemValue(fd int, id elemID, info elemInfo, valueStr string) error {
 		}
 
 	case SND_CTL_ELEM_TYPE_INTEGER:
-		n, err := strconv.ParseInt(valueStr, 10, 64)
-		if err != nil {
-			return fmt.Errorf("invalid integer: %s", valueStr)
-		}
-		for i := uint32(0); i < count; i++ {
-			putLong(val.Value[:], i, n)
+		if err := putIntegers(val.Value[:], count, values); err != nil {
+			return err
 		}
 
 	case SND_CTL_ELEM_TYPE_ENUMERATED:
@@ -509,7 +524,7 @@ func main() {
 		fmt.Printf("%s: %s\n", id.nameStr(), formatValue(fd, info, val))
 	} else {
 		// Set control value
-		err := setElemValue(fd, id, info, args[1])
+		err := setElemValue(fd, id, info, args[1:])
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error setting control '%s' to '%s': %v\n",
 				controlName, args[1], err)
